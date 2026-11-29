@@ -1,0 +1,18 @@
+plugins { id 'com.android.application' }
+// Gemini key comes from local.properties (gemini.key=...), never hardcoded in source
+def props = new Properties()
+file('../local.properties').withInputStream { props.load(it) }
+android {
+    namespace 'com.example.blinktv'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.example.blinktv'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        buildConfigField 'String', 'GEMINI_KEY', '"' + props.getProperty('gemini.key', '') + '"'
+    }
+    buildFeatures { buildConfig true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}

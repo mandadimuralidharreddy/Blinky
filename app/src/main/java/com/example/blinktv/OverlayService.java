@@ -1,7 +1,5 @@
 package com.example.blinktv;
 
-import android.animation.ArgbEvaluator;
-import android.animation.ValueAnimator;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -33,7 +31,7 @@ import android.widget.TextView;
  * (full-screen blink banner every INTERVAL_MS); when it leaves, they stop.
  */
 public class OverlayService extends Service {
-    static final long INTERVAL_MS = 30_000, BANNER_MS = 5_000, POLL_MS = 2_000; // calibration knobs
+    static final long INTERVAL_MS = 60_000, BANNER_MS = 10_000, POLL_MS = 2_000; // calibration knobs
     static final boolean AUTO_START = true; // true: reminders start by themselves when YouTube opens
     static final String GEMINI_MODEL = "gemini-3.5-flash-lite";
     static final int DOT_PX = 32; // status dot size in pixels, calibration knob
@@ -152,14 +150,14 @@ public class OverlayService extends Service {
 
     private int permTries;
     private String title; // "<title>, <channel>, null" from the media session of the last dump
-    private final java.util.Map<String, Boolean> kids = new java.util.HashMap<>();
     private final java.util.Set<String> asking = new java.util.HashSet<>();
 
-    /** Asks Gemini once per title whether the video is for children. Unknown / no key / error = true (keep reminding). */
+    /** Asks Gemini once per title (cached on disk: a title seen before never triggers a call) whether the video is for children. Unknown / no key / error = true (keep reminding). */
     private boolean isKids() {
         String t = title;
         if (t == null || BuildConfig.GEMINI_KEY.isEmpty()) return true;
-        Boolean k = kids.get(t);
+        android.content.SharedPreferences cache = getSharedPreferences("kids", MODE_PRIVATE); // survives restarts/reboots; ponytail: grows forever, clear if it ever matters
+        Boolean k = cache.contains(t) ? cache.getBoolean(t, true) : null;
         if (k == null && asking.add(t)) new Thread(() -> {
             try {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(
@@ -177,7 +175,7 @@ public class OverlayService extends Service {
                         .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
                 boolean yes = ans.trim().toUpperCase().startsWith("YES");
                 android.util.Log.i("BlinkTV", "gemini kids=" + yes);
-                h.post(() -> kids.put(t, yes));
+                cache.edit().putBoolean(t, yes).apply();
             } catch (Exception e) { // treated as kids; retry this title after a minute
                 android.util.Log.w("BlinkTV", "gemini failed: " + e);
                 h.postDelayed(() -> asking.remove(t), 60_000);
@@ -188,7 +186,7 @@ public class OverlayService extends Service {
 
     private void setRunning(boolean on) {
         running = on;
-        if (on) { offering = false; releaseFocus(); }
+        if (on) { offering = false; releaseFocus(); shown = 0; }
         closePinPad();
         h.removeCallbacks(tick); h.removeCallbacks(hideBanner);
         removeBanner();
@@ -216,9 +214,10 @@ public class OverlayService extends Service {
 
 
     /** Two-tone chime generated as PCM and played as media, so it comes out like YouTube's own audio. */
-    private void beep() {
+    private void beep(int n) {
         final int rate = 22050;
-        int[] hz = {880, 1320, 880, 1320};
+        int base = new int[]{880, 988, 784, 1047}[n % 4]; // pitch changes each time so it stays fresh
+        int[] hz = {base, base * 3 / 2, base, base * 3 / 2};
         int per = rate * 15 / 100; // 150 ms per tone
         short[] pcm = new short[per * hz.length];
         for (int i = 0; i < pcm.length; i++) {
@@ -311,37 +310,54 @@ public class OverlayService extends Service {
         if (pinView != null) { wm.removeView(pinView); pinView = null; }
     }
 
+    private int shown; // banners shown in this run: drives variety, compact mode and the star count
+    private static final int[][] THEMES = {{0xFFFFEB3B, 0xFF29B6F6}, {0xFF69F0AE, 0xFFFF4081}, {0xFFFFAB40, 0xFF7C4DFF}}; // text, iris
+    private static final String[] MSGS = {"Blink, blink, blink!", "Squeeze those eyes!", "Rest your eyes!", "Flutter, flutter!"};
+
+    /** Dimmed (not opaque) blink exercise. Banners alternate: full-screen (with the parents' stop button), then a small unfocusable card so the show is barely interrupted. */
     private void showBanner() {
         if (pinView != null) return; // someone is typing the PIN; skip this round
         removeBanner();
-        try { beep(); } catch (RuntimeException e) { /* sound is optional, never break the banner */ }
-        FrameLayout f = new FrameLayout(this);
-        f.setBackgroundColor(0xFFFF6D00);
-        ValueAnimator flash = ValueAnimator.ofObject(new ArgbEvaluator(), 0xFFFF6D00, 0xFFD500F9);
-        flash.setDuration(500); flash.setRepeatCount(ValueAnimator.INFINITE); flash.setRepeatMode(ValueAnimator.REVERSE);
-        flash.addUpdateListener(a -> f.setBackgroundColor((int) a.getAnimatedValue()));
-        f.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View v) { flash.start(); }
-            @Override public void onViewDetachedFromWindow(View v) { flash.cancel(); }
-        });
+        int n = shown++;
+        boolean full = n % 2 == 0; // alternate: big, small, big, small
+        int[] th = THEMES[n % THEMES.length];
+        try { beep(n); } catch (RuntimeException e) { /* sound is optional, never break the banner */ }
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL); col.setGravity(Gravity.CENTER);
-        col.addView(new EyesView(this), new LinearLayout.LayoutParams(1300, 520));
-        TextView t = new TextView(this);
-        t.setText("BLINK YOUR EYES!"); t.setTextSize(90); t.setTextColor(0xFFFFFFFF); t.setGravity(Gravity.CENTER);
+        EyesView eyes = new EyesView(this);
+        eyes.setIris(th[1]);
+        col.addView(eyes, new LinearLayout.LayoutParams(full ? 1300 : 560, full ? 520 : 220));
+        TextView t = label(MSGS[n % MSGS.length], full ? 80 : 34, th[0]);
         t.setShadowLayer(12, 0, 6, 0xFF000000);
-        t.animate().scaleX(1.12f).scaleY(1.12f).setDuration(400).withEndAction(new Runnable() { // pulse
-            boolean up = true;
-            @Override public void run() { up = !up; float s = up ? 1.12f : 1f; t.animate().scaleX(s).scaleY(s).setDuration(400).withEndAction(this); }
-        });
-        col.addView(t);
-        Button stop = new Button(this);
-        stop.setText("Parents: stop reminders"); stop.setOnClickListener(v -> requestStop());
-        col.addView(stop);
-        f.addView(col, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        banner = f;
-        wm.addView(banner, params(-1, -1, Gravity.CENTER, 0));
-        stop.requestFocus();
+        TextView cnt = label("Blink 1", full ? 50 : 26, 0xFFFFFFFF);
+        eyes.onBlink = c -> cnt.setText("Blink " + c);
+        TextView stars = label((n + 1) % 10 == 0 ? "\u2605 Great job! \u2605" : "\u2605 " + (n + 1), full ? 50 : 26, 0xFFFFD600);
+        col.addView(t); col.addView(cnt); col.addView(stars);
+        Button stop = null;
+        if (full) {
+            stop = new Button(this);
+            stop.setText("Parents: stop reminders"); stop.setOnClickListener(v -> requestStop());
+            col.addView(stop);
+        }
+        View root;
+        WindowManager.LayoutParams p;
+        if (full) {
+            FrameLayout f = new FrameLayout(this);
+            f.setBackgroundColor(0xD9000000); // dimmed, the video stays faintly visible
+            f.addView(col, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+            root = f; p = params(-1, -1, Gravity.CENTER, 0);
+        } else {
+            GradientDrawable g = new GradientDrawable();
+            g.setCornerRadius(40); g.setColor(0xE6202020);
+            col.setBackground(g); col.setPadding(40, 20, 40, 20);
+            root = col;
+            p = params(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+            p.x = 0; p.y = 80;
+        }
+        banner = root;
+        wm.addView(banner, p);
+        if (stop != null) stop.requestFocus();
     }
 
     private void removeBanner() {

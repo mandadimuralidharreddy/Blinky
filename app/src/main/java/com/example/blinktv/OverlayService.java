@@ -321,7 +321,7 @@ public class OverlayService extends Service {
         int n = shown++;
         boolean full = n % 2 == 0; // alternate: big, small, big, small
         int[] th = THEMES[n % THEMES.length];
-        try { beep(n); } catch (RuntimeException e) { /* sound is optional, never break the banner */ }
+        try { if (getSharedPreferences("settings", MODE_PRIVATE).getBoolean("sound", true)) beep(n); } catch (RuntimeException e) { /* sound is optional, never break the banner */ }
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL); col.setGravity(Gravity.CENTER);
         EyesView eyes = new EyesView(this);

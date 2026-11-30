@@ -53,7 +53,13 @@ public class MainActivity extends Activity {
             else Toast.makeText(this, "PIN must be 4 digits", Toast.LENGTH_SHORT).show();
         })));
 
-        root.addView(perm); root.addView(show); root.addView(toggle); root.addView(quit); root.addView(pin);
+        android.content.SharedPreferences prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        Button sound = new Button(this);
+        Runnable label = () -> sound.setText("Chime sound: " + (prefs.getBoolean("sound", true) ? "ON" : "OFF") + " (press to change)");
+        label.run();
+        sound.setOnClickListener(v -> ifPin(() -> { prefs.edit().putBoolean("sound", !prefs.getBoolean("sound", true)).apply(); label.run(); }));
+
+        root.addView(perm); root.addView(show); root.addView(toggle); root.addView(quit); root.addView(pin); root.addView(sound);
         setContentView(root);
         show.requestFocus();
     }

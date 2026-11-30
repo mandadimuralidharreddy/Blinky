@@ -34,6 +34,7 @@ public class OverlayService extends Service {
     static final long INTERVAL_MS = 60_000, BANNER_MS = 10_000, POLL_MS = 2_000; // calibration knobs
     static final boolean AUTO_START = true; // true: reminders start by themselves when YouTube opens
     static final String GEMINI_MODEL = "gemini-3.5-flash-lite";
+    static final long ACTIVITY_MS = 20 * 60_000; // watched time before the kid must do the star activity, calibration knob
     static final int DOT_PX = 32; // status dot size in pixels, calibration knob
     static final String YOUTUBE_PREFIX = "com.google.android.youtube"; // also covers youtube.tv / tvunplugged
 
@@ -123,6 +124,7 @@ public class OverlayService extends Service {
         boolean yt = fg != null && fg.startsWith(YOUTUBE_PREFIX);
         wasYoutube = yt;
         boolean active = yt && youtubePlaying() && isKids();
+        if (active && running && activityView == null && (playMs += POLL_MS) >= ACTIVITY_MS) startActivity();
         if (active == wasActive) return;
         wasActive = active;
         android.util.Log.i("BlinkTV", "yt=" + yt + " active=" + active);
@@ -234,11 +236,14 @@ public class OverlayService extends Service {
         h.postDelayed(t::release, 1500);
     }
 
-    private void requestStop() {
-        if (!Pin.has(this)) setRunning(false); else showPinPad();
+    private void requestStop() { askPin(() -> setRunning(false)); }
+
+    /** Runs ok now if no PIN is set, otherwise after the parent types the right PIN. */
+    private void askPin(Runnable ok) {
+        if (!Pin.has(this)) ok.run(); else showPinPad(ok);
     }
 
-    private void showPinPad() {
+    private void showPinPad(Runnable onOk) {
         if (pinView != null) return;
         h.removeCallbacks(hideBanner); // keep the banner behind the keypad while the PIN is typed
         StringBuilder entry = new StringBuilder();
@@ -257,7 +262,7 @@ public class OverlayService extends Service {
             for (int n = 0; n < Pin.LEN; n++) d.append(n < entry.length() ? "* " : "_ ");
             dots.setText(d);
             if (entry.length() == Pin.LEN) {
-                if (Pin.check(this, entry.toString())) { closePinPad(); setRunning(false); }
+                if (Pin.check(this, entry.toString())) { closePinPad(); onOk.run(); }
                 else { entry.setLength(0); dots.setText("Wrong PIN, try again"); }
             }
         };
@@ -308,6 +313,69 @@ public class OverlayService extends Service {
 
     private void closePinPad() {
         if (pinView != null) { wm.removeView(pinView); pinView = null; }
+    }
+
+    private long playMs; // YouTube time watched since the last activity
+    private View activityView;
+    private static final int[] STAR_POS = {Gravity.CENTER, Gravity.TOP | Gravity.START, Gravity.BOTTOM | Gravity.END, Gravity.TOP | Gravity.END, Gravity.BOTTOM | Gravity.START};
+
+    private void media(int code) {
+        AudioManager am = getSystemService(AudioManager.class);
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+    }
+
+    /** Level 1: pause the video and make the kid press OK on the remote 5 times (a big star moves around) before it resumes. */
+    private void startActivity() {
+        if (pinView != null) return;
+        playMs = 0;
+        removeBanner();
+        android.util.Log.i("BlinkTV", "activity: pausing");
+        media(KeyEvent.KEYCODE_MEDIA_PAUSE);
+        final int goal = 5;
+        FrameLayout f = new FrameLayout(this);
+        f.setBackgroundColor(0xFF1A237E);
+        TextView top = label("Press OK on the remote!", 60, 0xFFFFFFFF);
+        TextView prog = label(stars(0, goal), 80, 0xFFFFD600);
+        TextView star = label("\u2605", 300, 0xFFFFD600);
+        Button skip = new Button(this);
+        skip.setText("Parents: skip");
+        skip.setOnClickListener(v -> askPin(this::finishActivity));
+        f.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, STAR_POS[0]);
+        f.addView(star, sp);
+        f.addView(prog, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        f.addView(skip, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
+        int[] taps = {0};
+        f.setFocusable(true);
+        f.setOnKeyListener((v, k, e) -> {
+            if (e.getAction() != KeyEvent.ACTION_DOWN || (k != KeyEvent.KEYCODE_DPAD_CENTER && k != KeyEvent.KEYCODE_ENTER)) return false;
+            prog.setText(stars(++taps[0], goal));
+            if (taps[0] >= goal) { finishActivity(); return true; }
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, STAR_POS[taps[0] % STAR_POS.length]);
+            lp.setMargins(150, 150, 150, 150);
+            star.setLayoutParams(lp);
+            return true;
+        });
+        skip.setOnKeyListener((v, k, e) -> { // only OK presses the skip button; any other key goes back to the game
+            if (e.getAction() == KeyEvent.ACTION_DOWN && k != KeyEvent.KEYCODE_DPAD_CENTER && k != KeyEvent.KEYCODE_ENTER) { f.requestFocus(); return true; }
+            return false;
+        });
+        activityView = f;
+        wm.addView(f, params(-1, -1, Gravity.CENTER, 0));
+        f.requestFocus();
+    }
+
+    private static String stars(int done, int goal) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < goal; i++) b.append(i < done ? "\u2605 " : "\u2606 ");
+        return b.toString();
+    }
+
+    private void finishActivity() {
+        if (activityView != null) { wm.removeView(activityView); activityView = null; }
+        playMs = 0;
+        media(KeyEvent.KEYCODE_MEDIA_PLAY);
     }
 
     private int shown; // banners shown in this run: drives variety, compact mode and the star count
@@ -367,6 +435,7 @@ public class OverlayService extends Service {
     @Override public void onDestroy() {
         h.removeCallbacksAndMessages(null);
         removeBanner(); closePinPad();
+        if (activityView != null) wm.removeView(activityView);
         if (pill != null) wm.removeView(pill);
         super.onDestroy();
     }

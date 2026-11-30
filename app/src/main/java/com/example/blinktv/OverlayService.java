@@ -317,59 +317,22 @@ public class OverlayService extends Service {
 
     private long playMs; // YouTube time watched since the last activity
     private View activityView;
-    private static final int[] STAR_POS = {Gravity.CENTER, Gravity.TOP | Gravity.START, Gravity.BOTTOM | Gravity.END, Gravity.TOP | Gravity.END, Gravity.BOTTOM | Gravity.START};
-
     private void media(int code) {
         AudioManager am = getSystemService(AudioManager.class);
         am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
         am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
     }
 
-    /** Level 1: pause the video and make the kid press OK on the remote 5 times (a big star moves around) before it resumes. */
+    /** Level 1: pause the video and show a random remote mini-game (see Games); the video resumes when it is won or a parent skips (Back + PIN). */
     private void startActivity() {
         if (pinView != null) return;
         playMs = 0;
         removeBanner();
         android.util.Log.i("BlinkTV", "activity: pausing");
         media(KeyEvent.KEYCODE_MEDIA_PAUSE);
-        final int goal = 5;
-        FrameLayout f = new FrameLayout(this);
-        f.setBackgroundColor(0xFF1A237E);
-        TextView top = label("Press OK on the remote!", 60, 0xFFFFFFFF);
-        TextView prog = label(stars(0, goal), 80, 0xFFFFD600);
-        TextView star = label("\u2605", 300, 0xFFFFD600);
-        Button skip = new Button(this);
-        skip.setText("Parents: skip");
-        skip.setOnClickListener(v -> askPin(this::finishActivity));
-        f.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
-        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, STAR_POS[0]);
-        f.addView(star, sp);
-        f.addView(prog, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
-        f.addView(skip, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
-        int[] taps = {0};
-        f.setFocusable(true);
-        f.setOnKeyListener((v, k, e) -> {
-            if (e.getAction() != KeyEvent.ACTION_DOWN || (k != KeyEvent.KEYCODE_DPAD_CENTER && k != KeyEvent.KEYCODE_ENTER)) return false;
-            prog.setText(stars(++taps[0], goal));
-            if (taps[0] >= goal) { finishActivity(); return true; }
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, STAR_POS[taps[0] % STAR_POS.length]);
-            lp.setMargins(150, 150, 150, 150);
-            star.setLayoutParams(lp);
-            return true;
-        });
-        skip.setOnKeyListener((v, k, e) -> { // only OK presses the skip button; any other key goes back to the game
-            if (e.getAction() == KeyEvent.ACTION_DOWN && k != KeyEvent.KEYCODE_DPAD_CENTER && k != KeyEvent.KEYCODE_ENTER) { f.requestFocus(); return true; }
-            return false;
-        });
-        activityView = f;
-        wm.addView(f, params(-1, -1, Gravity.CENTER, 0));
-        f.requestFocus();
-    }
-
-    private static String stars(int done, int goal) {
-        StringBuilder b = new StringBuilder();
-        for (int i = 0; i < goal; i++) b.append(i < done ? "\u2605 " : "\u2606 ");
-        return b.toString();
+        activityView = Games.random(this, this::finishActivity, () -> askPin(this::finishActivity));
+        wm.addView(activityView, params(-1, -1, Gravity.CENTER, 0));
+        activityView.requestFocus();
     }
 
     private void finishActivity() {

@@ -46,20 +46,17 @@ public class MainActivity extends Activity {
         Button toggle = new Button(this); toggle.setText("3. Start / Stop reminders");
         toggle.setOnClickListener(v -> ifPin(() -> startForegroundService(new Intent(this, OverlayService.class).setAction("TOGGLE"))));
         Button quit = new Button(this); quit.setText("Remove button & stop reminders");
-        quit.setOnClickListener(v -> ifPin(() -> stopService(new Intent(this, OverlayService.class))));
+        quit.setOnClickListener(v -> ifPin(() -> { getSystemService(android.app.job.JobScheduler.class).cancel(1); stopService(new Intent(this, OverlayService.class)); }));
         Button pin = new Button(this); pin.setText("Set / change parent PIN");
         pin.setOnClickListener(v -> ifPin(() -> ask("New 4-digit PIN", n -> {
             if (n.length() == Pin.LEN) { Pin.set(this, n); Toast.makeText(this, "PIN saved", Toast.LENGTH_SHORT).show(); }
             else Toast.makeText(this, "PIN must be 4 digits", Toast.LENGTH_SHORT).show();
         })));
 
-        android.content.SharedPreferences prefs = getSharedPreferences("settings", MODE_PRIVATE);
-        Button sound = new Button(this);
-        Runnable label = () -> sound.setText("Chime sound: " + (prefs.getBoolean("sound", true) ? "ON" : "OFF") + " (press to change)");
-        label.run();
-        sound.setOnClickListener(v -> ifPin(() -> { prefs.edit().putBoolean("sound", !prefs.getBoolean("sound", true)).apply(); label.run(); }));
+        Button test = new Button(this); test.setText("Test activity now (pauses YouTube)");
+        test.setOnClickListener(v -> { startForegroundService(new Intent(this, OverlayService.class).setAction("ACTIVITY")); moveTaskToBack(true); });
 
-        root.addView(perm); root.addView(show); root.addView(toggle); root.addView(quit); root.addView(pin); root.addView(sound);
+        root.addView(perm); root.addView(show); root.addView(toggle); root.addView(quit); root.addView(pin); root.addView(test);
         setContentView(root);
         show.requestFocus();
     }

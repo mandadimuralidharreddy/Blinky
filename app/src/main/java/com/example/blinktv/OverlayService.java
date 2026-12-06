@@ -19,9 +19,6 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.media.AudioManager;
-import android.media.AudioAttributes;
-import android.media.AudioFormat;
-import android.media.AudioTrack;
 import android.graphics.drawable.GradientDrawable;
 import android.provider.Settings;
 import android.widget.TextView;
@@ -34,7 +31,7 @@ public class OverlayService extends Service {
     static final long INTERVAL_MS = 60_000, BANNER_MS = 10_000, POLL_MS = 2_000; // calibration knobs
     static final boolean AUTO_START = true; // true: reminders start by themselves when YouTube opens
     static final String GEMINI_MODEL = "gemini-3.5-flash-lite";
-    static final long ACTIVITY_MS = 20 * 60_000; // watched time before the kid must do the star activity, calibration knob
+    static final long ACTIVITY_MS = 10 * 60_000; // watched time before the kid must do the star activity, calibration knob
     static final int DOT_PX = 32; // status dot size in pixels, calibration knob
     static final String YOUTUBE_PREFIX = "com.google.android.youtube"; // also covers youtube.tv / tvunplugged
 
@@ -44,6 +41,7 @@ public class OverlayService extends Service {
     private Button pill;
     private View banner, pinView;
     private boolean running, wasYoutube, wasActive, offering; // offering = "press OK to restart" window after a stop
+    private android.media.projection.MediaProjection proj; // null until CaptureActivity got the (appop-granted) screen-capture permission
     private String fg;
     private long lastPoll;
 
@@ -65,8 +63,16 @@ public class OverlayService extends Service {
     };
 
     @Override public int onStartCommand(Intent i, int f, int id) {
+        if (i != null && "PROJ".equals(i.getAction())) { // result of CaptureActivity: keep the projection for screenshots
+            try {
+                proj = getSystemService(android.media.projection.MediaProjectionManager.class).getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
+                proj.registerCallback(new android.media.projection.MediaProjection.Callback() { @Override public void onStop() { proj = null; } }, h);
+                android.util.Log.i("BlinkTV", "screen capture ready");
+            } catch (Exception e) { android.util.Log.w("BlinkTV", "projection failed: " + e); }
+        }
         if (pill != null) {
             if (i != null && "TOGGLE".equals(i.getAction())) setRunning(!running);
+            if (i != null && "ACTIVITY".equals(i.getAction())) startActivity(); // test hook from the launcher screen
             return START_STICKY;
         }
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -78,6 +84,9 @@ public class OverlayService extends Service {
             h.postDelayed(() -> onStartCommand(null, 0, 0), 5_000);
             return START_STICKY;
         }
+        android.app.job.JobScheduler js = getSystemService(android.app.job.JobScheduler.class);
+        if (js.getPendingJob(1) == null) js.schedule(new android.app.job.JobInfo.Builder(1, new android.content.ComponentName(this, KeepAlive.class))
+                .setPeriodic(15 * 60_000).setPersisted(true).build()); // restarts us if the firmware killed the service or the boot broadcast was missed
         wm = getSystemService(WindowManager.class);
         usage = getSystemService(UsageStatsManager.class);
         lastPoll = System.currentTimeMillis() - 3_600_000;
@@ -99,6 +108,7 @@ public class OverlayService extends Service {
         WindowManager.LayoutParams p = params(DOT_PX, DOT_PX, Gravity.TOP | Gravity.END, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
         wm.addView(pill, p);
         h.post(poll);
+        if (proj == null) try { startActivity(new Intent(this, CaptureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception e) { android.util.Log.w("BlinkTV", "capture request failed: " + e); }
         return START_STICKY;
     }
 
@@ -154,29 +164,31 @@ public class OverlayService extends Service {
     private String title; // "<title>, <channel>, null" from the media session of the last dump
     private final java.util.Set<String> asking = new java.util.HashSet<>();
 
-    /** Asks Gemini once per title (cached on disk: a title seen before never triggers a call) whether the video is for children. Unknown / no key / error = true (keep reminding). */
+    /** Asks Gemini once per title (cached on disk: a title seen before never triggers a call) whether the video is a kids' show (music videos don't count). Unknown / no key / error = true (keep reminding). */
     private boolean isKids() {
         String t = title;
         if (t == null || BuildConfig.GEMINI_KEY.isEmpty()) return true;
-        android.content.SharedPreferences cache = getSharedPreferences("kids", MODE_PRIVATE); // survives restarts/reboots; ponytail: grows forever, clear if it ever matters
+        android.content.SharedPreferences cache = getSharedPreferences("remind", MODE_PRIVATE); // survives restarts/reboots; ponytail: grows forever, clear if it ever matters
         Boolean k = cache.contains(t) ? cache.getBoolean(t, true) : null;
         if (k == null && asking.add(t)) new Thread(() -> {
             try {
+                Thread.sleep(5000); // let the video get past its intro / loading frame
+                String shot = screenshotB64(); // optional extra evidence for Gemini
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(
                         "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent").openConnection();
                 c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(8000); c.setReadTimeout(15000);
                 c.setRequestProperty("Content-Type", "application/json");
                 c.setRequestProperty("x-goog-api-key", BuildConfig.GEMINI_KEY);
-                String prompt = "Is this YouTube video (title, channel) made for children? Answer only YES or NO. " + t;
+                String prompt = "Classify this YouTube video (title, channel). Answer with exactly one word: KIDS if it is a cartoon, show or learning video made for children to watch; MUSIC if it is a music video, song, lyrics or audio-style video; OTHER for anything else. A screenshot of the screen is attached when available; use it too. " + t;
                 c.getOutputStream().write(new org.json.JSONObject().put("contents", new org.json.JSONArray().put(new org.json.JSONObject()
-                        .put("parts", new org.json.JSONArray().put(new org.json.JSONObject().put("text", prompt))))).toString().getBytes("UTF-8"));
+                        .put("parts", parts(prompt, shot)))).toString().getBytes("UTF-8"));
                 java.io.InputStream in = c.getResponseCode() < 300 ? c.getInputStream() : null;
                 if (in == null) throw new java.io.IOException("HTTP " + c.getResponseCode());
                 String body = new java.util.Scanner(in, "UTF-8").useDelimiter("\\A").next();
                 String ans = new org.json.JSONObject(body).getJSONArray("candidates").getJSONObject(0)
                         .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
-                boolean yes = ans.trim().toUpperCase().startsWith("YES");
-                android.util.Log.i("BlinkTV", "gemini kids=" + yes);
+                boolean yes = ans.trim().toUpperCase().startsWith("KIDS"); // music videos and everything else: no reminders
+                android.util.Log.i("BlinkTV", "gemini kids=" + yes + " (" + ans.trim() + ")");
                 cache.edit().putBoolean(t, yes).apply();
             } catch (Exception e) { // treated as kids; retry this title after a minute
                 android.util.Log.w("BlinkTV", "gemini failed: " + e);
@@ -184,6 +196,41 @@ public class OverlayService extends Service {
             }
         }).start();
         return k == null || k;
+    }
+
+    private org.json.JSONArray parts(String prompt, String shotB64) throws org.json.JSONException {
+        org.json.JSONArray a = new org.json.JSONArray().put(new org.json.JSONObject().put("text", prompt));
+        if (shotB64 != null) a.put(new org.json.JSONObject().put("inline_data", new org.json.JSONObject().put("mime_type", "image/jpeg").put("data", shotB64)));
+        return a;
+    }
+
+    /** Grabs one frame of the screen (needs the MediaProjection from CaptureActivity), half size JPEG as base64; null when unavailable. Blocking: call off the main thread. */
+    private String screenshotB64() {
+        android.media.projection.MediaProjection mp = proj;
+        if (mp == null) return null;
+        try {
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            wm.getDefaultDisplay().getRealMetrics(dm);
+            int w = dm.widthPixels / 2, hh = dm.heightPixels / 2;
+            android.media.ImageReader r = android.media.ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2);
+            android.hardware.display.VirtualDisplay vd = mp.createVirtualDisplay("blink", w, hh, dm.densityDpi,
+                    android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.getSurface(), null, h);
+            android.media.Image img = null;
+            for (int n = 0; img == null && n < 30; n++) { img = r.acquireLatestImage(); if (img == null) Thread.sleep(100); }
+            vd.release();
+            if (img == null) { r.close(); return null; }
+            android.media.Image.Plane pl = img.getPlanes()[0];
+            android.graphics.Bitmap bm = android.graphics.Bitmap.createBitmap(pl.getRowStride() / pl.getPixelStride(), hh, android.graphics.Bitmap.Config.ARGB_8888);
+            bm.copyPixelsFromBuffer(pl.getBuffer()); img.close(); r.close();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            android.graphics.Bitmap.createBitmap(bm, 0, 0, w, hh).compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, out);
+            android.util.Log.i("BlinkTV", "screenshot " + w + "x" + hh + " " + out.size() + " bytes");
+            return android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            android.util.Log.w("BlinkTV", "screenshot failed: " + e);
+            if (e instanceof SecurityException) proj = null; // projection was revoked: ask again at next start
+            return null;
+        }
     }
 
     private void setRunning(boolean on) {
@@ -214,27 +261,6 @@ public class OverlayService extends Service {
         wm.updateViewLayout(pill, p);
     }
 
-
-    /** Two-tone chime generated as PCM and played as media, so it comes out like YouTube's own audio. */
-    private void beep(int n) {
-        final int rate = 22050;
-        int base = new int[]{880, 988, 784, 1047}[n % 4]; // pitch changes each time so it stays fresh
-        int[] hz = {base, base * 3 / 2, base, base * 3 / 2};
-        int per = rate * 15 / 100; // 150 ms per tone
-        short[] pcm = new short[per * hz.length];
-        for (int i = 0; i < pcm.length; i++) {
-            double fade = Math.min(1.0, Math.min(i % per, per - 1 - i % per) / 400.0);
-            pcm[i] = (short) (Math.sin(2 * Math.PI * hz[i / per] * i / rate) * 24000 * fade);
-        }
-        AudioTrack t = new AudioTrack(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build(),
-                new AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build(),
-                pcm.length * 2, AudioTrack.MODE_STATIC, android.media.AudioManager.AUDIO_SESSION_ID_GENERATE);
-        t.write(pcm, 0, pcm.length);
-        t.play();
-        h.postDelayed(t::release, 1500);
-    }
 
     private void requestStop() { askPin(() -> setRunning(false)); }
 
@@ -323,14 +349,14 @@ public class OverlayService extends Service {
         am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
     }
 
-    /** Level 1: pause the video and show a random remote mini-game (see Games); the video resumes when it is won or a parent skips (Back + PIN). */
+    /** Level 1: pause the video and show a pick-a-game menu (see Games); the video resumes when it is won or a parent skips (Back + PIN). */
     private void startActivity() {
-        if (pinView != null) return;
+        if (pinView != null || activityView != null) return;
         playMs = 0;
         removeBanner();
         android.util.Log.i("BlinkTV", "activity: pausing");
         media(KeyEvent.KEYCODE_MEDIA_PAUSE);
-        activityView = Games.random(this, this::finishActivity, () -> askPin(this::finishActivity));
+        activityView = Games.choose(this, this::finishActivity, () -> askPin(this::finishActivity));
         wm.addView(activityView, params(-1, -1, Gravity.CENTER, 0));
         activityView.requestFocus();
     }
@@ -352,7 +378,6 @@ public class OverlayService extends Service {
         int n = shown++;
         boolean full = n % 2 == 0; // alternate: big, small, big, small
         int[] th = THEMES[n % THEMES.length];
-        try { if (getSharedPreferences("settings", MODE_PRIVATE).getBoolean("sound", true)) beep(n); } catch (RuntimeException e) { /* sound is optional, never break the banner */ }
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL); col.setGravity(Gravity.CENTER);
         EyesView eyes = new EyesView(this);

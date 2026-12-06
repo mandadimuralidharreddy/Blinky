@@ -22,6 +22,7 @@ adb connect <TV_IP>:5555
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell appops set com.example.blinktv SYSTEM_ALERT_WINDOW allow
 adb shell appops set com.example.blinktv GET_USAGE_STATS allow
+adb shell appops set com.example.blinktv PROJECT_MEDIA allow   # silent screen capture: a frame is sent to Gemini to tell kids videos apart
 adb shell pm grant com.example.blinktv android.permission.DUMP
 ```
 
